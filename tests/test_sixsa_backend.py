@@ -1,6 +1,7 @@
 """The public SIXSA backend, including real training and exact grid checks."""
 import json
 import logging
+import sys
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -181,7 +182,7 @@ def test_reference_training_defaults_are_preserved():
     from bsixsa.backend.sixsa import flows
 
     cfg = SIXSA()
-    assert cfg.n_nde == 7 and cfg.flow_torch_threads is None
+    assert cfg.n_nde == 7 and cfg.flow_torch_threads is None and cfg.flow_warm_start is False
     budget = dict(training_batch_size=1024, max_num_epochs=500, stop_after_epochs=10)
     assert [member.model_dump() for member in cfg.flow_members()] == [
         dict(model="zuko_nsf", hidden_features=30, num_transforms=3, num_bins=8, **budget),
@@ -197,28 +198,60 @@ def test_reference_training_defaults_are_preserved():
     assert (flows._LEARNING_RATE, flows._VALIDATION_FRACTION, flows._CLIP_MAX_NORM) == (1e-3, 0.2, 1.0)
 
 
-@pytest.mark.parametrize("d, n_jobs, cpus, explicit, expected", [
-    (5, 16, 16, None, 1), (19, 16, 16, None, 1), (20, 16, 16, None, 2), (41, 16, 16, None, 4),
-    (41, 2, 16, None, 2), (41, 16, 3, None, 3), (5, 16, 16, 6, 6),
-])
-def test_flows_train_on_threads_set_by_dimension_within_the_fit_cores(
-        d, n_jobs, cpus, explicit, expected, monkeypatch, tmp_path):
-    import torch
+@pytest.mark.parametrize("n_jobs, explicit, threads, workers",
+                         [(16, None, 2, 7), (32, None, 4, 7), (4, None, 1, 4), (1, None, 1, 1), (16, 6, 6, 7)])
+def test_flows_train_side_by_side_on_their_share_of_the_cores(
+        n_jobs, explicit, threads, workers, monkeypatch, tmp_path):
+    calls, parallel = [], []
 
-    seen = []
+    def fake_parallel(n_jobs):
+        parallel.append(n_jobs)
+        return lambda tasks: [function(*args, **kwargs) for function, args, kwargs in tasks]
 
-    def fake_train(*args, **kwargs):
-        seen.append(torch.get_num_threads())
+    def fake_train(u, z, *, log_dir, **kwargs):
+        calls.append(kwargs)
+        Path(log_dir).mkdir(parents=True)
         return object(), dict(epochs_trained=1, best_validation_loss=0.0, attempts=1)
 
+    monkeypatch.setattr("bsixsa.backend.sixsa._sixsa.joblib.Parallel", fake_parallel)
     monkeypatch.setattr("bsixsa.backend.sixsa._sixsa.train_flow", fake_train)
     monkeypatch.setattr("bsixsa.backend.sixsa._sixsa.FlowProposal", lambda *args, **kwargs: object())
-    monkeypatch.setattr("bsixsa.backend.sixsa._sixsa.available_cpu_count", lambda: cpus)
-    backend = SimpleNamespace(config=SIXSA(n_nde=2, flow_torch_threads=explicit), rng=np.random.default_rng(0),
-                              solver=SimpleNamespace(num_parameters=d, _n_jobs=n_jobs), outdir=tmp_path)
-    before = torch.get_num_threads()
-    SIXSABackend._train_flows(backend, 1, None, None, None)
-    assert seen == [expected, expected] and torch.get_num_threads() == before
+    backend = SimpleNamespace(config=SIXSA(n_nde=7, flow_torch_threads=explicit), rng=np.random.default_rng(0),
+                              solver=SimpleNamespace(_n_jobs=n_jobs), outdir=tmp_path)
+    flows, _ = SIXSABackend._train_flows(backend, 1, None, None, None)
+    assert parallel == [workers] and len(flows) == 7 and [call["threads"] for call in calls] == [threads] * 7
+    assert len({call["seed"] for call in calls}) == 7 and all(call["init"] is None for call in calls)
+    assert all((tmp_path / "round_1" / f"member_{k}" / "flow.pt").is_file() for k in range(7))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("n_jobs", [2, 1])
+def test_flows_warm_start_from_the_previous_round_and_are_saved(n_jobs, tmp_path):
+    import joblib
+    import torch
+
+    rng = np.random.default_rng(0)
+    u = rng.uniform(size=(600, 2))
+    z = u + 0.05 * rng.normal(size=u.shape)
+    flow = dict(hidden_features=16, num_transforms=2, training_batch_size=128, max_num_epochs=3, stop_after_epochs=2)
+    backend = SimpleNamespace(config=SIXSA(n_nde=2, flow=flow, flow_warm_start=True), rng=np.random.default_rng(1),
+                              solver=SimpleNamespace(_n_jobs=n_jobs), outdir=tmp_path, _estimators=[])
+    first, _ = SIXSABackend._train_flows(backend, 1, u, z, z[0])
+    # Round 2 trains on narrower pairs: a fresh network would z-score them anew, a warm one keeps round 1's.
+    second, _ = SIXSABackend._train_flows(backend, 2, 0.5 * u, 0.5 * z, 0.5 * z[0])
+    for old, new in zip(first, second):
+        old_state, new_state = old.estimator.state_dict(), new.estimator.state_dict()
+        assert torch.equal(old_state["net.transform.transforms.0.loc"], new_state["net.transform.transforms.0.loc"])
+        # In this process the copy leaves round 1's flows as they were.
+        weights = "net.transform.transforms.1.hyper.0.weight"
+        assert not torch.equal(old_state[weights], new_state[weights])
+    saved = torch.load(tmp_path / "round_2" / "member_1" / "flow.pt", weights_only=False)
+    assert saved.name == "round2/member1"
+    assert np.allclose(saved.log_prob_raw(u[:50]), second[1].log_prob_raw(u[:50]))
+    assert np.isfinite(second[0].log_prob_raw(saved.sample_raw(100, rng))).all()
+    if n_jobs > 1:  # the workers never imported bsixsa, hence never XSPEC
+        imported = joblib.Parallel(n_jobs=n_jobs)(joblib.delayed(lambda: "bsixsa" in sys.modules)() for _ in range(4))
+        assert not any(imported)
 
 
 @pytest.mark.parametrize("d, efficiency, ess", [

@@ -8,6 +8,7 @@ code $z$ of a spectrum. Evaluated at the observed code, it becomes a
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,6 +18,7 @@ import numpy as np
 import torch
 from scipy.special import logsumexp
 
+from ..._torch_utils import torch_threads
 from .certify import Proposal
 
 __all__ = ["FlowProposal", "MixtureProposal", "train_flow"]
@@ -114,6 +116,8 @@ def train_flow(
     stop_after_epochs: int,
     seed: int,
     log_dir: str | Path,
+    threads: int | None = None,
+    init: Any | None = None,
 ) -> tuple[Any, dict]:
     """Train one flow on ``(u, z)`` pairs; return the estimator and its training record.
 
@@ -121,18 +125,23 @@ def train_flow(
     ``"zuko_nsf"`` only. A training whose loss diverges is retried up to
     twice, each time with half the learning rate and a new seed derived
     from *seed*. Training curves are written to *log_dir* for TensorBoard.
+    *threads* sets torch's intra-op threads while it trains (``None`` keeps
+    the current setting). With *init*, a trained estimator of the same
+    architecture, training starts from a copy of it, z-scoring included,
+    instead of a fresh network.
     """
     learning_rate = _LEARNING_RATE
     for attempt in range(_DIVERGENCE_RETRIES + 1):
         attempt_seed = int(seed) if attempt == 0 else int(np.random.default_rng([int(seed), attempt]).integers(2**31 - 1))
         attempt_dir = Path(log_dir) if attempt == 0 else Path(log_dir) / f"retry_{attempt}"
         try:
-            estimator, inference = _train_once(
-                u, z, model=model, hidden_features=hidden_features, num_transforms=num_transforms,
-                num_bins=num_bins, training_batch_size=training_batch_size, max_num_epochs=max_num_epochs,
-                stop_after_epochs=stop_after_epochs, learning_rate=learning_rate, seed=attempt_seed,
-                log_dir=attempt_dir,
-            )
+            with torch_threads(threads):
+                estimator, inference = _train_once(
+                    u, z, model=model, hidden_features=hidden_features, num_transforms=num_transforms,
+                    num_bins=num_bins, training_batch_size=training_batch_size, max_num_epochs=max_num_epochs,
+                    stop_after_epochs=stop_after_epochs, learning_rate=learning_rate, seed=attempt_seed,
+                    log_dir=attempt_dir, init=init,
+                )
             break
         except (ValueError, RuntimeError) as error:
             if not _diverged(error) or attempt == _DIVERGENCE_RETRIES:
@@ -168,6 +177,7 @@ def _train_once(
     learning_rate: float,
     seed: int,
     log_dir: Path,
+    init: Any | None = None,
 ) -> tuple[Any, Any]:
     """One sbi training run; returns the estimator and the sbi inference object (for its summary)."""
     from sbi.inference import NPE_C
@@ -178,17 +188,23 @@ def _train_once(
 
     if model not in ("zuko_nsf", "zuko_maf"):
         raise ValueError(f"model must be 'zuko_nsf' or 'zuko_maf', got {model!r}.")
-    theta = torch.as_tensor(np.asarray(u, dtype=np.float32))
-    x = torch.as_tensor(np.asarray(z, dtype=np.float32)).reshape(theta.shape[0], -1)
+    # Copies: joblib hands large arrays to its workers as read-only memmaps, which torch would share.
+    theta = torch.as_tensor(np.array(u, dtype=np.float32))
+    x = torch.as_tensor(np.array(z, dtype=np.float32)).reshape(theta.shape[0], -1)
     d = theta.shape[1]
 
     torch.manual_seed(int(seed))
     writer = SummaryWriter(log_dir=str(log_dir))
     try:
-        # sbi's own num_bins default (10) differs from zuko's (8): always pass it to a spline flow.
-        architecture = {"num_bins": int(num_bins)} if model == "zuko_nsf" else {}
-        estimator_builder = posterior_nn(model, hidden_features=hidden_features, num_transforms=num_transforms,
-                                         **architecture)
+        if init is None:
+            # sbi's own num_bins default (10) differs from zuko's (8): always pass it to a spline flow.
+            architecture = {"num_bins": int(num_bins)} if model == "zuko_nsf" else {}
+            estimator_builder = posterior_nn(model, hidden_features=hidden_features, num_transforms=num_transforms,
+                                             **architecture)
+        else:
+            def estimator_builder(theta: torch.Tensor, x: torch.Tensor) -> Any:
+                """sbi builds the network here: a copy of *init*, so that the previous flow is left as it was."""
+                return copy.deepcopy(init)
         inference = NPE_C(
             prior=BoxUniform(torch.zeros(d), torch.ones(d)), density_estimator=estimator_builder,
             show_progress_bars=False, tracker=TensorBoardTracker(writer),
