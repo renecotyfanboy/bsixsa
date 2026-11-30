@@ -575,8 +575,15 @@ class SIXSA(BackendConfig):
     flow_torch_threads: PositiveInt | None = Field(
         default=None,
         description=(
-            "Torch threads while a flow trains; `None` takes one per 10 free parameters (at least one), "
-            "within the solver's `n_jobs` and the available CPUs."
+            "Torch threads of each flow; the flows train side by side in worker processes, so `None` shares "
+            "the solver's `n_jobs` cores between them (at least one each)."
+        ),
+    )
+    flow_warm_start: StrictBool = Field(
+        default=False,
+        description=(
+            "Start flow `k` of each round after the first from a copy of flow `k` of the previous round, "
+            "z-scoring included, instead of a fresh network; it trains on the new round's pairs only."
         ),
     )
     compressor: ScoreCompressorConfig | AutoencoderConfig = Field(

@@ -40,18 +40,21 @@ import time
 import warnings
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
+import torch
+from joblib.externals.cloudpickle import register_pickle_by_value
 
 from ..abc import Backend
 from ..config import SIXSA, AutoencoderConfig, FlowConfig
+from ... import _torch_utils
 from ..._cube import in_cube, latin_hypercube, to_physical
-from ..._torch_utils import torch_threads
-from ...convenience import available_cpu_count
 from ...restriction import Restriction, run_history_matching
 from ...restriction.region import _to_jsonable
 from ...solver import FitResults, Solver
 from .certify import Certificate, Proposal, certify, rank
+from . import flows as flows_module
 from .compressor import Compressor
 from .flows import FlowProposal, MixtureProposal, train_flow
 from .sampling import importance_sample, resample
@@ -145,6 +148,8 @@ class SIXSABackend(Backend):
         # Lowest C-stat folded so far, in the cube: the score compressor's fiducial.
         self._best_u: np.ndarray | None = None
         self._best_cstat = np.inf
+        # The last round's trained flows, which `flow_warm_start` starts the next round from.
+        self._estimators: list = []
 
     def _to_physical(self, u: np.ndarray) -> np.ndarray:
         """Physical parameters of cube points."""
@@ -266,23 +271,42 @@ class SIXSABackend(Backend):
 
     def _train_flows(self, r: int, u: np.ndarray, z: np.ndarray,
                      z_obs: np.ndarray) -> tuple[list[FlowProposal], list[dict]]:
-        """Train the `n_nde` flows on the `(u, z)` pairs, each frozen at the observation's code."""
+        """Train the `n_nde` flows on the `(u, z)` pairs, each frozen at the observation's code.
+
+        The flows train side by side in joblib's worker processes, each on
+        its share of the solver's `n_jobs` cores (in this process when
+        `n_jobs` is 1). With `flow_warm_start`, flow `k` starts from flow `k`
+        of the previous round. Each flow is saved as
+        `round_<r>/member_<k>/flow.pt`, a
+        [`FlowProposal`][bsixsa.backend.sixsa.flows.FlowProposal] that
+        `torch.load(path, weights_only=False)` gives back.
+        """
+        cfg = self.config
+        members = cfg.flow_members()
+        n_jobs = self.solver._n_jobs
+        # d = 41, 16 cores: seven flows side by side on 2 threads each beat one after another on 16 threads ~2x.
+        threads = cfg.flow_torch_threads or max(n_jobs // len(members), 1)
+        warm = cfg.flow_warm_start and r > 1
+        dirs = [self.outdir / f"round_{r}" / f"member_{k}" for k in range(len(members))]
+        calls = [dict(member.model_dump(), seed=int(self.rng.integers(2**31 - 1)), threads=threads, log_dir=dirs[k],
+                      init=self._estimators[k] if warm else None) for k, member in enumerate(members)]
+        # loky's workers are fresh interpreters: a worker forked from this process would inherit XSPEC's state,
+        # and on macOS torch cannot even start in it. They get the training code by value, so that none of them
+        # imports bsixsa, hence XSPEC.
+        for module in (flows_module, _torch_utils):
+            register_pickle_by_value(module)
+        results = joblib.Parallel(n_jobs=min(len(members), n_jobs))(
+            joblib.delayed(train_flow)(u, z, **call) for call in calls)
+        self._estimators = [estimator for estimator, _ in results]
         flows, infos = [], []
-        # Threads pay only at high d: 16 gain nothing at d = 5; at d = 41, 4 run 2.6x faster and 16 only 3.3x.
-        threads = self.config.flow_torch_threads or min(
-            max(self.solver.num_parameters // 10, 1), self.solver._n_jobs, available_cpu_count())
-        with torch_threads(threads):
-            for k, member in enumerate(self.config.flow_members()):
-                estimator, info = train_flow(
-                    u, z, **member.model_dump(), seed=int(self.rng.integers(2**31 - 1)),
-                    log_dir=self.outdir / f"round_{r}" / f"member_{k}",
-                )
-                flows.append(FlowProposal(estimator, z_obs, name=f"round{r}/member{k}"))
-                infos.append(info)
-                _LOG.info("SIXSA round %d flow %d/%d (%s): %d epochs, best validation loss %.4f%s",
-                          r, k + 1, self.config.n_nde, _architecture(member), info["epochs_trained"],
-                          info["best_validation_loss"],
-                          "" if info["attempts"] == 1 else f" after {info['attempts'] - 1} diverged attempt(s)")
+        for k, (member, (estimator, info)) in enumerate(zip(members, results)):
+            flows.append(FlowProposal(estimator, z_obs, name=f"round{r}/member{k}"))
+            torch.save(flows[-1], dirs[k] / "flow.pt")
+            infos.append(info)
+            _LOG.info("SIXSA round %d flow %d/%d (%s): %d epochs, best validation loss %.4f%s",
+                      r, k + 1, self.config.n_nde, _architecture(member), info["epochs_trained"],
+                      info["best_validation_loss"],
+                      "" if info["attempts"] == 1 else f" after {info['attempts'] - 1} diverged attempt(s)")
         return flows, infos
 
     def _warn_if_region_cuts_posterior(self, r: int, cert: Certificate) -> None:
